@@ -7,7 +7,6 @@ from llm import get_client
 client, MODEL = get_client()
 DB = "postgresql://postgres:dev@localhost:5432/postgres"
 
-# ---------- Tools: LLM-ന് ഉപയോഗിക്കാൻ അനുവാദമുള്ള functions ----------
 TOOLS = [
     {"type": "function", "function": {
         "name": "get_transaction",
@@ -23,10 +22,73 @@ TOOLS = [
         "description": "List transactions where gateway_status and ledger_status disagree.",
         "parameters": {"type": "object", "properties": {}},
     }},
+    {"type": "function", "function": {
+        "name": "request_reversal",
+        "description": (
+            "Create a reversal REQUEST for a transaction where the merchant was "
+            "credited for a failed payment. This does NOT execute the reversal. "
+            "An ops manager must approve it."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "txn_id": {"type": "string"},
+                "reason": {"type": "string", "description": "Short business reason"},
+            },
+            "required": ["txn_id", "reason"],
+        },
+    }},
 ]
 
+
+def audit(cur, actor, action, txn_id, details):
+    cur.execute(
+        "INSERT INTO audit_log (actor, action, txn_id, details) VALUES (%s, %s, %s, %s)",
+        (actor, action, txn_id, json.dumps(details, default=str)),
+    )
+
+
+def request_reversal(conn, cur, args):
+    txn_id = args.get("txn_id")
+    reason = (args.get("reason") or "").strip()
+    if not txn_id or not reason:
+        return {"error": "txn_id and reason are required"}
+
+    cur.execute(
+        "SELECT amount, gateway_status, ledger_status FROM transactions WHERE txn_id = %s",
+        (txn_id,),
+    )
+    row = cur.fetchone()
+    if not row:
+        return {"error": f"Transaction {txn_id} not found"}
+
+    amount, gw, ledger = row
+    # Business rule code-ൽ: FAILED + POSTED മാത്രം reverse ചെയ്യാം
+    if not (gw == "FAILED" and ledger == "POSTED"):
+        return {"error": f"Reversal not allowed: gateway={gw}, ledger={ledger}. "
+                         "Only FAILED + POSTED transactions can be reversed."}
+
+    try:
+        # Amount DB-യിൽ നിന്ന്. LLM-ൽ നിന്ന് ഒരിക്കലും എടുക്കില്ല.
+        cur.execute(
+            """INSERT INTO reversal_requests (txn_id, amount, reason, requested_by)
+               VALUES (%s, %s, %s, 'agent') RETURNING id""",
+            (txn_id, amount, reason),
+        )
+    except psycopg.errors.UniqueViolation:
+        conn.rollback()
+        return {"error": f"A pending reversal request already exists for {txn_id}"}
+
+    request_id = cur.fetchone()[0]
+    audit(cur, "agent", "REVERSAL_REQUESTED", txn_id,
+          {"request_id": request_id, "amount": amount, "reason": reason})
+    conn.commit()
+    return {"request_id": request_id, "status": "PENDING_APPROVAL",
+            "amount": str(amount), "currency": "KWD"}
+
+
 def run_tool(name: str, args: dict) -> str:
-    args = {k: v for k, v in args.items() if k}   # {'': {}} പോലുള്ള junk args കളയുന്നു
+    args = {k: v for k, v in args.items() if k}
     print(f"  [tool] {name}({args})")
 
     with psycopg.connect(DB) as conn, conn.cursor() as cur:
@@ -58,12 +120,17 @@ def run_tool(name: str, args: dict) -> str:
                        WHEN amount >= 100 THEN 2 ELSE 3 END,
                   amount DESC
             """)
+
+        elif name == "request_reversal":
+            return json.dumps(request_reversal(conn, cur, args), default=str)
+
         else:
             return json.dumps({"error": f"unknown tool {name}"})
 
         cols = [d.name for d in cur.description]
         rows = [dict(zip(cols, r)) for r in cur.fetchall()]
         return json.dumps(rows, default=str)
+
 
 SYSTEM = """You are a payments operations analyst for a Kuwaiti eWallet.
 Investigate transaction issues using the tools. Never invent data.
@@ -72,9 +139,13 @@ Rules:
 - Use the severity and issue_type returned by the tools exactly. Never change them.
 - Always state the amount with currency (e.g. KWD 150.750).
 - List issues in the order the tool returns them (most severe first).
-- For each issue give: what happened, the risk, and up to 3 recommended actions.
-- You can only RECOMMEND actions; you cannot execute refunds or reversals.
+- For every MERCHANT_OVERCREDITED issue, call request_reversal with a short reason.
+- Never claim a reversal was executed. Say it is PENDING ops manager approval
+  and give the request_id.
+- If request_reversal returns an error, report the error honestly.
+- For other issues, recommend up to 3 actions.
 - Keep the whole answer under 250 words."""
+
 
 def call_llm(messages, retries=3):
     for attempt in range(retries):
@@ -87,16 +158,15 @@ def call_llm(messages, retries=3):
             time.sleep(wait)
     raise RuntimeError("Rate limit: retries exhausted")
 
+
 def ask(question: str, max_steps: int = 8) -> str:
     messages = [{"role": "system", "content": SYSTEM},
                 {"role": "user", "content": question}]
-    for step in range(max_steps):
+    for _ in range(max_steps):
         msg = call_llm(messages).choices[0].message
-
         if not msg.tool_calls:
             return msg.content
 
-        # Assistant message-ൽ നിന്ന് ആവശ്യമുള്ള fields മാത്രം history-യിലേക്ക് ചേർക്കുന്നു
         messages.append({
             "role": "assistant",
             "content": msg.content or "",
@@ -113,8 +183,9 @@ def ask(question: str, max_steps: int = 8) -> str:
                              "content": run_tool(tc.function.name, args)})
     return "Stopped: max steps reached."
 
+
 if __name__ == "__main__":
     print(f"Model: {MODEL}\n")
-    answer = ask("Run today's reconciliation check and tell me what needs attention.")
+    answer = ask("Run today's reconciliation check and take the required actions.")
     print("\n=== AGENT ANSWER ===\n")
     print(answer)

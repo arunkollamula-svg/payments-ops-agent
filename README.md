@@ -38,8 +38,42 @@ python agent.py
 2. TXN1002 - CUSTOMER_NOT_CREDITED (MEDIUM) - KWD 12.000
 ```
 
+## Maker-checker approval workflow
+The agent can only **request** a reversal. A different, human approver must
+approve it before the ledger changes.
+
+```
+Agent (maker) ──request_reversal──► reversal_requests (PENDING)
+                                          │
+Ops manager (checker) ──approve──────────►│──► ledger: REVERSED
+                                          │
+                       every step ──────► audit_log
+```
+
+Controls enforced in code and the database, not in the prompt:
+- Only FAILED + POSTED transactions are eligible for reversal
+- The amount is read from the database, never taken from the LLM
+- One pending request per transaction (partial unique index)
+- The maker cannot approve their own request
+- State is re-checked under a row lock (`FOR UPDATE`) at approval time
+- Ledger update, request status and audit entry commit in one transaction
+
+```powershell
+python agent.py                         # agent finds issues, requests reversal
+python approvals.py list                # ops manager sees pending requests
+python approvals.py approve 1 --by ops.manager --note "Verified in MPGS"
+python approvals.py audit               # full audit trail
+```
+
+## Known gaps
+- Approver identity is a CLI argument in this prototype; production needs
+  authenticated identity and role checks (planned: FastAPI + auth).
+- The agent can suggest status values that don't exist (e.g. "COMPLETED");
+  statuses will be constrained to an enum.
+
 ## Roadmap
-- [ ] Human approval workflow for reversals
-- [ ] FastAPI service
+- [x] Reconciliation agent with deterministic severity
+- [x] Human approval workflow (maker-checker) with audit log
+- [ ] FastAPI service with authentication
 - [ ] Evaluation test suite
 - [ ] Cloud deployment
